@@ -2,14 +2,12 @@ import json
 import os
 import re
 from pathlib import Path
-from urllib.parse import quote
 
 from flask import Flask, abort, jsonify, send_file, send_from_directory
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
 LIBRARY_DIR = Path(os.environ.get("CD_LIBRARY_DIR", BASE_DIR / "library")).resolve()
-WALLPAPER_DIR = BASE_DIR / "data" / "wallpapers"
 
 AUDIO_EXTS = {".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus"}
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif", ".tif", ".tiff"}
@@ -65,7 +63,7 @@ def detect_art(entries):
     if not disc and leftovers:
         disc = leftovers.pop(0)
 
-    return front, back, disc or front
+    return front, back, disc
 
 
 def safe_album_path(album_id):
@@ -83,61 +81,36 @@ def build_album(album_id):
     album_path = safe_album_path(album_id)
     entries = sorted(p.name for p in album_path.iterdir() if p.is_file())
 
-    # Optional metadata can name artwork and order tracks. Unlisted files
-    # are still discovered automatically.
+    # album.json is entirely optional and only ever contributes display
+    # metadata (title/artist/year) — art and tracks are always detected
+    # from the folder's actual files, so no filename ever needs listing.
     manifest = {}
     manifest_path = album_path / "album.json"
     if manifest_path.exists():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
-            if not isinstance(manifest, dict):
-                manifest = {}
-        except (json.JSONDecodeError, OSError, UnicodeError):
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
             manifest = {}
 
     front, back, disc = detect_art(entries)
-    art = manifest.get("art")
-    if isinstance(art, dict):
-        def art_override(key, fallback):
-            name = art.get(key)
-            return name if isinstance(name, str) and name in entries and Path(name).suffix.lower() in IMAGE_EXTS else fallback
-
-        front = art_override("front", front)
-        back = art_override("back", back)
-        disc = art_override("disc", disc)
 
     audio_files = sorted(
         (f for f in entries if Path(f).suffix.lower() in AUDIO_EXTS), key=natural_key
     )
-    ordered = []
-    titles = {}
-    if isinstance(manifest.get("tracks"), list):
-        for entry in manifest["tracks"]:
-            if not isinstance(entry, dict):
-                continue
-            name = entry.get("file")
-            if not isinstance(name, str) or name not in audio_files or name in titles:
-                continue
-            title = entry.get("title")
-            ordered.append(name)
-            titles[name] = title if isinstance(title, str) and title.strip() else guess_title(name)
-    ordered.extend(f for f in audio_files if f not in titles)
     tracks = [
-        {"file": f, "title": titles.get(f, guess_title(f)), "url": f"/media/{quote(album_id)}/{quote(f)}"}
-        for f in ordered
+        {"file": f, "title": guess_title(f), "url": f"/media/{album_id}/{f}"}
+        for f in audio_files
     ]
 
-    title = manifest.get("title")
-    artist = manifest.get("artist")
     return {
         "id": album_id,
-        "title": title if isinstance(title, str) and title.strip() else album_id.replace("-", " ").replace("_", " ").title(),
-        "artist": artist if isinstance(artist, str) and artist.strip() else "Unknown Artist",
+        "title": manifest.get("title") or album_id.replace("-", " ").replace("_", " ").title(),
+        "artist": manifest.get("artist") or "Unknown Artist",
         "year": manifest.get("year"),
         "art": {
-            "front": f"/media/{quote(album_id)}/{quote(front)}" if front else None,
-            "back": f"/media/{quote(album_id)}/{quote(back)}" if back else None,
-            "disc": f"/media/{quote(album_id)}/{quote(disc)}" if disc else None,
+            "front": f"/media/{album_id}/{front}" if front else None,
+            "back": f"/media/{album_id}/{back}" if back else None,
+            "disc": f"/media/{album_id}/{disc}" if disc else None,
         },
         "tracks": tracks,
     }
@@ -153,22 +126,6 @@ def api_albums():
     albums = [build_album(album_id) for album_id in album_ids]
     albums = [a for a in albums if a["tracks"] or a["art"]["front"]]
     return jsonify(albums)
-
-
-@app.route("/api/wallpapers")
-def api_wallpapers():
-    wallpapers = [{"id": "studio", "name": "Studio", "url": None}]
-    if WALLPAPER_DIR.is_dir():
-        for path in sorted(WALLPAPER_DIR.iterdir(), key=lambda p: natural_key(p.name)):
-            if path.is_file() and path.suffix.lower() in {".jpg", ".jpeg", ".png", ".webp", ".avif", ".svg"}:
-                wallpapers.append({"id": path.name, "name": path.stem.replace("-", " ").replace("_", " ").title(),
-                                   "url": f"/wallpapers/{quote(path.name)}"})
-    return jsonify(wallpapers)
-
-
-@app.route("/wallpapers/<path:filename>")
-def wallpaper(filename):
-    return send_from_directory(WALLPAPER_DIR, filename)
 
 
 @app.route("/media/<album_id>/<path:filename>")
@@ -193,6 +150,4 @@ def web_assets(filename):
 
 
 if __name__ == "__main__":
-    from waitress import serve
-
-    serve(app, host="0.0.0.0", port=5000, threads=4)
+    app.run(host="0.0.0.0", port=5000, debug=True)

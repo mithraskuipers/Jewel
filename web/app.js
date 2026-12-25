@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
-import gsap from "gsap";
+import { gsap } from "gsap";
 
 // ---------------------------------------------------------------------------
 // Case geometry (scene units, proportioned like a real jewel case:
@@ -56,10 +56,15 @@ const SWIPE_THRESHOLD = 40; // px
 
 // Open (focused) view
 const OPEN_Z = 1.6;
-const OPEN_CAM_X = -0.35; // frame the open cover and disc together on wide displays
+const OPEN_CAM_X = -0.12; // framed tight on the disc; the swung cover is partly cropped
 const PANEL_W = 380;
 
 // The floating "now playing" case, fixed in camera space.
+const FLOATER_SCALE = 0.36;
+const FLOATER_OFFSET = { x: 0.95, y: -0.5, z: -2.6 };
+const FLOATER_SPIN_SPEED = 0.35;
+const FLOATER_BOB_AMOUNT = 0.035;
+const FLOATER_BOB_SPEED = 0.8;
 
 const TAU = Math.PI * 2;
 const $ = (id) => document.getElementById(id);
@@ -78,10 +83,10 @@ let M = {};
 let cases = []; // one record per album, see createCaseObject
 let selected = null;
 let nowPlayingRecord = null; // stays set across close/reopen, unlike `selected`
+let floater;
 let mode = "browse"; // browse | focused | opening | open | closing
 let browseIndex = null;
 let discSpeed = 0;
-let lastFrame = 0;
 let audioCtx, analyser, freqData, visCtx, accentColor = "#0071e3";
 let currentTrackIndex = 0;
 let hoverRecord = null;
@@ -98,14 +103,8 @@ const viewShift = { x: 0, y: 0 };
 const lastShift = { x: 0, y: 0 };
 const audioEl = $("audio-el");
 
-try {
-  init();
-  loadAlbums();
-} catch (error) {
-  $("loading").classList.add("is-message");
-  $("loading").querySelector("span").textContent = "The 3D player could not start. Enable WebGL in your browser and reload.";
-  console.error(error);
-}
+init();
+loadAlbums();
 
 // ---------------------------------------------------------------------------
 // Scene setup
@@ -114,7 +113,6 @@ function init() {
   renderer = new THREE.WebGLRenderer({
     canvas: $("scene"),
     antialias: true,
-    alpha: true,
     powerPreference: "high-performance",
   });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
@@ -129,7 +127,7 @@ function init() {
 
   scene = new THREE.Scene();
   bgTexture = makeBackgroundTexture();
-  document.body.style.backgroundImage = `url("${bgTexture.image.toDataURL()}")`;
+  scene.background = bgTexture;
 
   camera = new THREE.PerspectiveCamera(40, window.innerWidth / window.innerHeight, 0.1, 100);
   camera.position.set(0, 0.62, 5.4);
@@ -143,7 +141,7 @@ function init() {
 
   keyLight = new THREE.DirectionalLight(0xffffff, 0.9);
   keyLight.castShadow = true;
-  keyLight.shadow.mapSize.set(1024, 1024);
+  keyLight.shadow.mapSize.set(2048, 2048);
   keyLight.shadow.camera.left = -7;
   keyLight.shadow.camera.right = 7;
   keyLight.shadow.camera.top = 7;
@@ -171,11 +169,10 @@ function init() {
   glintTexture = makeGlintTexture();
   buildSharedAssets();
   veil = createVeil();
-  wireAppearance();
-  wireFullscreen();
 
   raycaster = new THREE.Raycaster();
   pointer = new THREE.Vector2();
+  floater = createFloater();
 
   const canvas = renderer.domElement;
   canvas.addEventListener("pointerdown", onPointerDownCanvas);
@@ -193,10 +190,7 @@ function init() {
   $("close-btn").addEventListener("click", closeCase);
   $("panel-hide-btn").addEventListener("click", () => setPanelCollapsed(true));
   $("panel-show-btn").addEventListener("click", () => setPanelCollapsed(false));
-  $("overview-btn").addEventListener("click", openCollection);
-  $("open-album").addEventListener("click", () => {
-    if (mode === "browse" && browseIndex != null) selectCase(cases[browseIndex]);
-  });
+  $("overview-btn").addEventListener("click", resetToOverview);
   $("nav-prev").addEventListener("click", () => browseStep(-1));
   $("nav-next").addEventListener("click", () => browseStep(1));
   $("mini-open").addEventListener("click", reopenNowPlaying);
@@ -300,11 +294,6 @@ function buildSharedAssets() {
   GEO.discEdge = new THREE.CylinderGeometry(DISC_R, DISC_R, DISC_T, 160, 1, true).rotateX(Math.PI / 2);
   GEO.discHole = new THREE.CylinderGeometry(DISC_R * DISC_HOLE, DISC_R * DISC_HOLE, DISC_T, 48, 1, true).rotateX(Math.PI / 2);
   GEO.glint = new THREE.RingGeometry(DISC_R * DISC_PRINT, DISC_R * 0.995, 160, 1);
-  GEO.lidEdges = new THREE.EdgesGeometry(GEO.lidShell, 35);
-  GEO.trayRim = new THREE.TorusGeometry(DISC_R * 1.012, 0.003, 8, 160);
-  GEO.discRim = new THREE.TorusGeometry(DISC_R * 0.994, 0.0012, 6, 160);
-  GEO.hubRing = new THREE.RingGeometry(DISC_R * 0.265, DISC_R * 0.27, 128);
-  GEO.hubInner = new THREE.RingGeometry(DISC_R * 0.15, DISC_R * 0.154, 96);
   GEO.blob = new THREE.PlaneGeometry(CASE_W * 1.5, CASE_T * 7.5);
 
   // Clear polystyrene as a reflection-only layer: black body, almost fully
@@ -334,9 +323,9 @@ function buildSharedAssets() {
   });
   M.hub = new THREE.MeshPhysicalMaterial({ color: 0x1a1b1e, roughness: 0.4, clearcoat: 0.6, clearcoatRoughness: 0.15 });
   M.paper = new THREE.MeshStandardMaterial({ color: 0xf1efe9, roughness: 0.8 });
+  // The inside of the front booklet is unprinted unless separate artwork is supplied.
+  M.bookletInside = new THREE.MeshStandardMaterial({ color: 0xe9e5dc, roughness: 0.95 });
   M.metal = new THREE.MeshStandardMaterial({ color: 0xe2e5eb, metalness: 1, roughness: 0.2 });
-  M.edge = new THREE.LineBasicMaterial({ color: 0xaab5c4, transparent: true, opacity: 0.26, depthWrite: false });
-  M.rim = new THREE.MeshPhysicalMaterial({ color: 0x34363b, roughness: 0.27, clearcoat: 1 });
   M.hit = new THREE.MeshBasicMaterial({ visible: false });
 }
 
@@ -345,7 +334,7 @@ function createVeil() {
   // the shelf. It samples the same gradient as the background, so the shelf
   // dissolves into the studio instead of being covered by a flat colour.
   const mat = new THREE.ShaderMaterial({
-    uniforms: { map: { value: bgTexture }, uCrop: { value: new THREE.Vector2(1, 1) }, uOpacity: { value: 0 }, uDepth: { value: 0.95 } },
+    uniforms: { map: { value: bgTexture }, uOpacity: { value: 0 }, uDepth: { value: 0.95 } },
     vertexShader: `
       varying vec2 vUv;
       uniform float uDepth;
@@ -356,10 +345,9 @@ function createVeil() {
     fragmentShader: `
       uniform sampler2D map;
       uniform float uOpacity;
-      uniform vec2 uCrop;
       varying vec2 vUv;
       void main() {
-        vec4 c = texture2D(map, (vUv - 0.5) * uCrop + 0.5);
+        vec4 c = texture2D(map, vUv);
         gl_FragColor = vec4(c.rgb, uOpacity);
         #include <colorspace_fragment>
       }`,
@@ -388,10 +376,7 @@ function setVeilDistance(d) {
 // ---------------------------------------------------------------------------
 function loadArt(url, aspect = 1) {
   if (!url) return placeholderTex;
-  const tex = textureLoader.load(url, (t) => fitTexture(t, aspect), undefined, () => {
-    tex.image = placeholderTex.image;
-    tex.needsUpdate = true;
-  });
+  const tex = textureLoader.load(url, (t) => fitTexture(t, aspect));
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.anisotropy = maxAniso;
   return tex;
@@ -480,7 +465,7 @@ function makeGlintTexture() {
 
 // The disc label: artwork cropped to a circle, with the clear hub, mirror band
 // and centre hole of a real CD. Painted once the artwork has loaded.
-function makeDiscTexture(url, album) {
+function makeDiscTexture(url) {
   const S = 1024;
   const c = S / 2;
   const canvas = document.createElement("canvas");
@@ -500,20 +485,8 @@ function makeDiscTexture(url, album) {
       const s = Math.min(img.width, img.height);
       ctx.drawImage(img, (img.width - s) / 2, (img.height - s) / 2, s, s, 0, 0, S, S);
     } else {
-      const silver = ctx.createLinearGradient(0, 0, S, S);
-      silver.addColorStop(0, "#e5e9f1");
-      silver.addColorStop(0.5, "#aebacb");
-      silver.addColorStop(1, "#e1e6ef");
-      ctx.fillStyle = silver;
+      ctx.fillStyle = "#dfe0e5";
       ctx.fillRect(0, 0, S, S);
-      if (album) {
-        ctx.fillStyle = "#374252";
-        ctx.textAlign = "center";
-        ctx.font = "600 48px -apple-system, Segoe UI, sans-serif";
-        ctx.fillText(fitText(ctx, album.title, S * 0.65), c, S * 0.22);
-        ctx.font = "400 26px -apple-system, Segoe UI, sans-serif";
-        ctx.fillText(fitText(ctx, album.artist, S * 0.6), c, S * 0.82);
-      }
     }
     ctx.restore();
 
@@ -589,206 +562,14 @@ function makeSpineTexture(album) {
   return tex;
 }
 
-function makeCoverTexture(album) {
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = 768;
-  const ctx = canvas.getContext("2d");
-  const hue = [...album.title].reduce((n, ch) => (n * 31 + ch.charCodeAt(0)) >>> 0, 0) % 360;
-  const gradient = ctx.createLinearGradient(0, 0, 768, 768);
-  gradient.addColorStop(0, `hsl(${hue} 34% 39%)`);
-  gradient.addColorStop(1, `hsl(${hue} 32% 15%)`);
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, 768, 768);
-  ctx.strokeStyle = "rgba(255,255,255,.15)";
-  ctx.lineWidth = 2;
-  for (let r = 90; r < 410; r += 13) {
-    ctx.beginPath();
-    ctx.arc(510, 270, r, 0, TAU);
-    ctx.stroke();
-  }
-  ctx.fillStyle = "rgba(0,0,0,.22)";
-  ctx.fillRect(0, 510, 768, 258);
-  ctx.fillStyle = "#fff";
-  ctx.font = "600 48px -apple-system, Segoe UI, sans-serif";
-  ctx.fillText(fitText(ctx, album.title, 660), 52, 610);
-  ctx.font = "400 30px -apple-system, Segoe UI, sans-serif";
-  ctx.fillStyle = "rgba(255,255,255,.78)";
-  ctx.fillText(fitText(ctx, album.artist, 660), 52, 665);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  return texture;
-}
-
-function artworkUrl(record) {
-  if (record.album.art.front) return record.album.art.front;
-  if (!record.fallbackUrl && record.textures?.[0]?.image?.toDataURL) {
-    record.fallbackUrl = record.textures[0].image.toDataURL();
-  }
-  return record.fallbackUrl || "";
-}
-
 // ---------------------------------------------------------------------------
 // Library loading
 // ---------------------------------------------------------------------------
-let wallpaperRequest = 0;
-let activeWallpaperTexture = null;
-let wallpaperAspect = 1;
-let noticeTimer;
-
-function notify(message) {
-  const notice = $("notice");
-  notice.textContent = message;
-  notice.classList.add("shown");
-  clearTimeout(noticeTimer);
-  noticeTimer = setTimeout(() => notice.classList.remove("shown"), 4000);
-}
-
-function updateWallpaperCrop() {
-  if (!veil) return;
-  const screenAspect = window.innerWidth / window.innerHeight;
-  veil.material.uniforms.uCrop.value.set(
-    Math.min(1, screenAspect / wallpaperAspect),
-    Math.min(1, wallpaperAspect / screenAspect)
-  );
-}
-
-function storedWallpaper() {
-  try { return localStorage.getItem("cd-shelf-wallpaper") || "studio"; }
-  catch { return "studio"; }
-}
-
-function applyWallpaper(item, persist = true) {
-  const request = ++wallpaperRequest;
-  const commit = (texture, aspect, url) => {
-    if (request !== wallpaperRequest) {
-      if (texture !== bgTexture) texture.dispose();
-      return;
-    }
-    if (activeWallpaperTexture && activeWallpaperTexture !== texture) activeWallpaperTexture.dispose();
-    activeWallpaperTexture = texture === bgTexture ? null : texture;
-    wallpaperAspect = aspect;
-    veil.material.uniforms.map.value = texture;
-    document.body.style.backgroundImage = `url(${JSON.stringify(url)})`;
-    document.body.dataset.wallpaper = item.id === "studio" ? "studio" : "custom";
-    updateWallpaperCrop();
-    if (persist) {
-      try { localStorage.setItem("cd-shelf-wallpaper", item.id); } catch { /* storage unavailable */ }
-    }
-    document.querySelectorAll(".wallpaper-choice").forEach((button) => {
-      button.setAttribute("aria-pressed", String(button.dataset.id === item.id));
-    });
-    $("wallpaper-status").textContent = "";
-  };
-  if (!item.url) {
-    commit(bgTexture, 1, bgTexture.image.toDataURL());
-    return;
-  }
-  textureLoader.load(item.url, (texture) => {
-    texture.colorSpace = THREE.SRGBColorSpace;
-    const image = texture.image;
-    commit(texture, image.width / image.height, item.url);
-  }, undefined, () => {
-    if (request === wallpaperRequest) $("wallpaper-status").textContent = "Could not load this wallpaper.";
-  });
-}
-
-function wireAppearance() {
-  const dialog = $("wallpaper-dialog");
-  $("wallpaper-btn").addEventListener("click", () => dialog.showModal());
-  $("wallpaper-close").addEventListener("click", () => dialog.close());
-  $("collection-close").addEventListener("click", () => $("collection-dialog").close());
-  for (const modal of [dialog, $("collection-dialog")]) {
-    modal.addEventListener("click", (event) => {
-      if (event.target !== modal) return;
-      const r = modal.getBoundingClientRect();
-      if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) modal.close();
-    });
-  }
-  fetch("/api/wallpapers").then((response) => {
-    if (!response.ok) throw new Error("Wallpaper list unavailable");
-    return response.json();
-  }).then((items) => {
-    const options = $("wallpaper-options");
-    options.replaceChildren();
-    for (const item of items) {
-      const button = document.createElement("button");
-      button.className = "wallpaper-choice";
-      button.dataset.id = item.id;
-      button.setAttribute("aria-pressed", String(item.id === "studio"));
-      const preview = document.createElement("span");
-      preview.className = "wallpaper-preview";
-      if (item.url) preview.style.backgroundImage = `url(${JSON.stringify(item.url)})`;
-      const label = document.createElement("span");
-      label.textContent = item.name;
-      button.append(preview, label);
-      button.addEventListener("click", () => applyWallpaper(item));
-      options.appendChild(button);
-    }
-    const saved = items.find((item) => item.id === storedWallpaper());
-    if (saved && saved.id !== "studio") applyWallpaper(saved, false);
-  }).catch(() => { $("wallpaper-status").textContent = "Wallpaper list unavailable."; });
-}
-
-function wireFullscreen() {
-  const button = $("fullscreen-btn");
-  if (!document.fullscreenEnabled || !document.documentElement.requestFullscreen) {
-    button.hidden = true;
-    return;
-  }
-  button.addEventListener("click", async () => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await document.documentElement.requestFullscreen();
-    } catch {
-      notify("Full screen is unavailable in this browser.");
-    }
-  });
-  document.addEventListener("fullscreenchange", () => {
-    const label = document.fullscreenElement ? "Exit full screen" : "Enter full screen";
-    button.setAttribute("aria-label", label);
-    button.title = label;
-    button.setAttribute("aria-pressed", String(!!document.fullscreenElement));
-  });
-}
-
-function openCollection() {
-  if (mode !== "browse" || !cases.length) return;
-  const grid = $("collection-grid");
-  grid.replaceChildren();
-  for (const [index, record] of cases.entries()) {
-    const button = document.createElement("button");
-    button.className = "collection-card";
-    const art = document.createElement(record.album.art.front ? "img" : "span");
-    if (record.album.art.front) {
-      art.alt = "";
-      art.loading = "lazy";
-      art.src = record.album.art.front;
-    } else {
-      art.className = "collection-placeholder";
-      art.textContent = "◉";
-      art.setAttribute("aria-hidden", "true");
-    }
-    const title = document.createElement("strong");
-    title.textContent = record.album.title;
-    const artist = document.createElement("span");
-    artist.textContent = record.album.artist;
-    button.append(art, title, artist);
-    button.addEventListener("click", () => {
-      $("collection-dialog").close();
-      browseTo(index);
-      selectCase(record);
-    });
-    grid.appendChild(button);
-  }
-  $("collection-dialog").showModal();
-}
-
 async function loadAlbums() {
   const loadingEl = $("loading");
   const label = loadingEl.querySelector("span");
   try {
     const res = await fetch("/api/albums");
-    if (!res.ok) throw new Error("Library unavailable");
     const albums = await res.json();
     if (!albums.length) {
       loadingEl.classList.add("is-message");
@@ -835,9 +616,6 @@ function buildCaseBody({ frontTex, backTex, spineTex }) {
   tray.castShadow = true;
   tray.receiveShadow = true;
   tilt.add(tray);
-  const trayRim = new THREE.Mesh(GEO.trayRim, M.rim);
-  trayRim.position.z = TRAY_FACE + 0.002;
-  tilt.add(trayRim);
 
   for (const sx of [-1, 1]) {
     const rail = new THREE.Mesh(GEO.rail, M.tray);
@@ -860,7 +638,11 @@ function buildCaseBody({ frontTex, backTex, spineTex }) {
   }
   tilt.add(hub);
 
-  const backMat = new THREE.MeshBasicMaterial({ map: backTex, toneMapped: false });
+  const backMat = new THREE.MeshBasicMaterial({
+    map: backTex,
+    color: backTex ? 0xffffff : 0xe9e5dc,
+    toneMapped: false,
+  });
   const backArt = new THREE.Mesh(GEO.backPlane, backMat);
   backArt.rotation.y = Math.PI;
   backArt.position.set(STRIP_W / 2, 0, -CASE_T / 2 - 0.0008);
@@ -887,8 +669,9 @@ function buildCaseBody({ frontTex, backTex, spineTex }) {
   hinge.add(lid);
 
   const frontMat = new THREE.MeshBasicMaterial({ map: frontTex, toneMapped: false });
-  const insideMat = new THREE.MeshBasicMaterial({ map: backTex, toneMapped: false });
-  const booklet = new THREE.Mesh(GEO.booklet, [M.paper, M.paper, M.paper, M.paper, frontMat, insideMat]);
+  // BoxGeometry groups are +X, -X, +Y, -Y, +Z, -Z.
+  // Only the outward-facing +Z face receives the front image.
+  const booklet = new THREE.Mesh(GEO.booklet, [M.paper, M.paper, M.paper, M.paper, frontMat, M.bookletInside]);
   booklet.position.set(STRIP_W / 2, 0, LID_T / 2 - 0.007);
   booklet.castShadow = true;
   lid.add(booklet);
@@ -898,15 +681,17 @@ function buildCaseBody({ frontTex, backTex, spineTex }) {
   frontStrip.castShadow = true;
   lid.add(frontStrip);
   lid.add(new THREE.Mesh(GEO.lidShell, M.glass));
-  lid.add(new THREE.LineSegments(GEO.lidEdges, M.edge));
   tilt.add(hinge);
 
-  return { tilt, hinge, frontMat, backMat, spineMat, insideMat };
+  return { tilt, hinge, frontMat, backMat, spineMat };
 }
 
 function createCaseObject(album) {
   const group = new THREE.Group();
-  const body = buildCaseBody({ frontTex: placeholderTex, backTex: placeholderTex, spineTex: placeholderTex });
+  const frontTex = loadArt(album.art.front, 1);
+  const backTex = album.art.back ? loadArt(album.art.back, BACK_ASPECT) : null;
+  const spineTex = makeSpineTexture(album);
+  const body = buildCaseBody({ frontTex, backTex, spineTex });
   group.add(body.tilt);
 
   const hit = new THREE.Mesh(GEO.hit, M.hit);
@@ -930,9 +715,9 @@ function createCaseObject(album) {
     hinge: body.hinge,
     frontMat: body.frontMat,
     backMat: body.backMat,
-    insideMat: body.insideMat,
-    spineMat: body.spineMat,
-    textures: null,
+    frontTex,
+    backTex,
+    spineTex,
     discPivot: null,
     discMesh: null,
     glint: null,
@@ -941,26 +726,6 @@ function createCaseObject(album) {
   };
   cases.push(record);
   return record;
-}
-
-// Keep artwork resident only for cases near the current shelf position.
-function setArtworkResident(record, resident) {
-  if (resident && !record.textures) {
-    const front = record.album.art.front ? loadArt(record.album.art.front, 1) : makeCoverTexture(record.album);
-    const back = record.album.art.back || record.album.art.front
-      ? loadArt(record.album.art.back || record.album.art.front, BACK_ASPECT) : front;
-    const spine = makeSpineTexture(record.album);
-    record.textures = [front, back, spine];
-    record.frontMat.map = front;
-    record.backMat.map = record.insideMat.map = back;
-    record.spineMat.map = spine;
-  } else if (!resident && record.textures) {
-    for (const texture of new Set(record.textures)) {
-      if (texture !== placeholderTex) texture.dispose();
-    }
-    record.textures = null;
-    record.frontMat.map = record.backMat.map = record.insideMat.map = record.spineMat.map = placeholderTex;
-  }
 }
 
 // The disc is built the first time a case is opened, so a large library does
@@ -974,7 +739,7 @@ function ensureDisc(record) {
 
   const spin = new THREE.Group();
   const labelMat = new THREE.MeshBasicMaterial({
-    map: makeDiscTexture(record.album.art.disc || record.album.art.front, record.album),
+    map: makeDiscTexture(record.album.art.disc),
     transparent: true,
     toneMapped: false,
   });
@@ -988,14 +753,6 @@ function ensureDisc(record) {
   data.rotation.y = Math.PI;
   spin.add(data);
   spin.add(new THREE.Mesh(GEO.discEdge, M.metal));
-  const rim = new THREE.Mesh(GEO.discRim, M.metal);
-  rim.position.z = DISC_T / 2;
-  spin.add(rim);
-  for (const geometry of [GEO.hubRing, GEO.hubInner]) {
-    const ring = new THREE.Mesh(geometry, M.metal);
-    ring.position.z = DISC_T / 2 + 0.0002;
-    spin.add(ring);
-  }
   const hole = new THREE.Mesh(GEO.discHole, M.metal);
   hole.material = M.metal.clone();
   hole.material.side = THREE.DoubleSide;
@@ -1028,15 +785,42 @@ function ensureDisc(record) {
   record.discPivot = pivot;
   record.discMesh = spin;
   record.glint = glint;
-  record.discResources = [labelMat.map, labelMat, hole.material, ...(glint ? [glint.material] : [])];
 }
 
-function releaseDisc(record) {
-  if (!record.discPivot || record.isOpen || record === selected) return;
-  record.tilt.remove(record.discPivot);
-  record.discResources.forEach((resource) => resource.dispose());
-  record.discPivot = record.discMesh = record.glint = null;
-  record.discResources = null;
+// The small "now playing" case that floats near the corner whenever a track is
+// playing. It is a plain closed case parented to the camera so it stays put on
+// screen, with its artwork swapped to match the album that is playing.
+function createFloater() {
+  const body = buildCaseBody({ frontTex: placeholderTex, backTex: placeholderTex, spineTex: placeholderTex });
+  body.tilt.traverse((o) => {
+    o.castShadow = false;
+    o.receiveShadow = false;
+  });
+  const group = new THREE.Group();
+  group.scale.setScalar(FLOATER_SCALE);
+  group.position.set(FLOATER_OFFSET.x, FLOATER_OFFSET.y, FLOATER_OFFSET.z);
+  group.rotation.y = 0.35;
+  group.visible = false;
+  group.add(body.tilt);
+  camera.add(group);
+  return { group, body };
+}
+
+function setFloaterAlbum(record) {
+  const { frontMat, backMat, spineMat } = floater.body;
+  frontMat.map = record.frontTex;
+  backMat.map = record.backTex;
+  backMat.color.setHex(record.backTex ? 0xffffff : 0xe9e5dc);
+  spineMat.map = record.spineTex;
+  frontMat.needsUpdate = backMat.needsUpdate = spineMat.needsUpdate = true;
+}
+
+function updateFloater(delta) {
+  const playing = nowPlayingRecord && !audioEl.paused;
+  floater.group.visible = !!playing;
+  if (!playing) return;
+  floater.body.tilt.rotation.y += FLOATER_SPIN_SPEED * delta;
+  floater.group.position.y = FLOATER_OFFSET.y + Math.sin(clock.elapsedTime * FLOATER_BOB_SPEED) * FLOATER_BOB_AMOUNT;
 }
 
 function reopenNowPlaying() {
@@ -1084,8 +868,6 @@ function applyLayout(index, { animate = true } = {}) {
     const show = index == null || Math.abs(i - index) <= VISIBLE_RADIUS || c === selected;
     const wasVisible = g.visible;
     g.visible = show;
-    setArtworkResident(c, show);
-    if (!show) releaseDisc(c);
     if (!show) return;
     if (c === selected && mode !== "browse") return; // the focused case is driven by its own timeline
 
@@ -1113,10 +895,7 @@ function overviewDistance() {
 
 function browsePose() {
   if (browseIndex == null) return { y: 0.5, z: overviewDistance(), ty: 0, tz: 0, shiftY: 0.03 };
-  const aspect = window.innerWidth / window.innerHeight;
-  const z = Math.max(3.65, 2.25 / aspect);
-  const shiftY = window.innerWidth < 1100 && nowPlayingRecord ? 0.12 : 0.035;
-  return { y: 0.5, z, ty: 0.12, tz: 0.3, shiftY };
+  return { y: 0.62, z: 5.4, ty: 0.12, tz: 0.3, shiftY: 0.05 };
 }
 
 function flyToBrowsePose(duration = 0.7) {
@@ -1130,22 +909,17 @@ function flyToBrowsePose(duration = 0.7) {
 // Open view geometry: how far back the camera sits and how far the scene is
 // shifted so the case stays clear of the player panel.
 function openUsableWidth() {
-  return window.innerWidth >= 1100 && !panelCollapsed ? window.innerWidth - (PANEL_W + 56) : window.innerWidth;
+  return window.innerWidth >= 900 && !panelCollapsed ? window.innerWidth - (PANEL_W + 56) : window.innerWidth;
 }
 function openDistance() {
   const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
   const aspect = openUsableWidth() / window.innerHeight;
-  const bottomPanel = window.innerWidth < 1100 && !panelCollapsed;
-  const heightFit = (bottomPanel ? 1.12 : 0.85) / Math.tan(halfFov);
-  return THREE.MathUtils.clamp(Math.max(0.75 / (Math.tan(halfFov) * aspect), heightFit), 2.2, 16);
+  return THREE.MathUtils.clamp(0.75 / (Math.tan(halfFov) * aspect), 2.2, 9);
 }
 function openShift() {
   if (panelCollapsed) return { x: 0, y: 0 };
-  if (window.innerWidth >= 1100) return { x: (PANEL_W + 56) / 2, y: 0 };
-  return { x: 0, y: window.innerHeight * 0.20 };
-}
-function openTargetX() {
-  return window.innerWidth >= 1100 && !panelCollapsed ? OPEN_CAM_X : 0;
+  if (window.innerWidth >= 900) return { x: (PANEL_W + 56) / 2, y: 0 };
+  return { x: 0, y: window.innerHeight * 0.17 };
 }
 
 function updateViewShift() {
@@ -1213,7 +987,11 @@ function resetToOverview() {
     closeCase();
     return;
   }
-  openCollection();
+  if (browseIndex == null) return;
+  browseIndex = null;
+  applyLayout(null);
+  flyToBrowsePose(0.9);
+  updateCaption();
 }
 
 function pickAt(clientX, clientY) {
@@ -1230,8 +1008,16 @@ function pickCase() {
   return { record: cases.find((c) => c.hit === hit.object), point: hit.point };
 }
 
+function floaterHit() {
+  return floater.group.visible && raycaster.intersectObject(floater.group, true).length > 0;
+}
+
 function openFromPointer(clientX, clientY) {
   pickAt(clientX, clientY);
+  if (floaterHit()) {
+    reopenNowPlaying();
+    return;
+  }
   const picked = pickCase();
   if (!picked) return;
   const idx = cases.indexOf(picked.record);
@@ -1273,7 +1059,7 @@ function onPointerMoveCanvas(event) {
   if (mode === "open") {
     const rec = selected;
     const onDisc = rec && rec.discPivot && raycaster.intersectObject(rec.discPivot, true).length > 0;
-    canvas.style.cursor = onDisc ? "pointer" : "default";
+    canvas.style.cursor = onDisc || floaterHit() ? "pointer" : "default";
     return;
   }
   if (mode !== "browse") {
@@ -1281,14 +1067,15 @@ function onPointerMoveCanvas(event) {
     return;
   }
 
-  const picked = pickCase();
+  const overFloater = floaterHit();
+  const picked = overFloater ? null : pickCase();
   hoverRecord = picked ? picked.record : null;
   if (picked) {
     const local = picked.record.group.worldToLocal(picked.point.clone());
     hoverLocal.x = THREE.MathUtils.clamp(local.x / (CASE_W / 2), -1, 1);
     hoverLocal.y = THREE.MathUtils.clamp(local.y / (CASE_H / 2), -1, 1);
   }
-  canvas.style.cursor = picked ? "pointer" : "default";
+  canvas.style.cursor = overFloater || picked ? "pointer" : "default";
 }
 
 function onWheel(event) {
@@ -1320,7 +1107,6 @@ function handleOpenCaseClick(clientX, clientY) {
 
 function onKeyDown(event) {
   if (event.metaKey || event.ctrlKey || event.altKey) return;
-  if (document.querySelector("dialog[open]")) return;
   const target = event.target;
   const onButton = target && target.closest && target.closest("button");
   const onRange = target && target.tagName === "INPUT" && target.type === "range";
@@ -1368,20 +1154,9 @@ function onKeyDown(event) {
 // Opening and closing a case
 // ---------------------------------------------------------------------------
 function selectCase(record) {
-  if (!record || mode !== "browse") return;
   selected = record;
   browseIndex = cases.indexOf(record);
   setMode("focused");
-  // Start audio in the original tap/key gesture for tablet browser playback.
-  if (nowPlayingRecord !== record && record.album.tracks.length) {
-    nowPlayingRecord = record;
-    playTrack(record.album, 0);
-  } else if (!record.album.tracks.length) {
-    audioEl.pause();
-    audioEl.removeAttribute("src");
-    audioEl.load();
-    nowPlayingRecord = null;
-  }
   syncMiniPlayer();
 
   const dist = openDistance();
@@ -1394,9 +1169,8 @@ function selectCase(record) {
   tl.to(record.group.position, { x: 0, y: FLOOR_Y + CASE_H / 2, z: OPEN_Z, duration: 1, ease }, 0);
   tl.to(record.group.rotation, { x: 0, y: 0, z: 0, duration: 1, ease }, 0);
   tl.to(record.group.scale, { x: 1, y: 1, z: 1, duration: 1, ease }, 0);
-  const targetX = openTargetX();
-  tl.to(camera.position, { x: targetX, y: 0.14, z: OPEN_Z + dist, duration: 1, ease }, 0);
-  tl.to(lookTarget, { x: targetX, y: 0, z: OPEN_Z, duration: 1, ease }, 0);
+  tl.to(camera.position, { x: OPEN_CAM_X, y: 0.14, z: OPEN_Z + dist, duration: 1, ease }, 0);
+  tl.to(lookTarget, { x: OPEN_CAM_X, y: 0, z: OPEN_Z, duration: 1, ease }, 0);
   tl.to(viewShift, { x: shift.x, y: shift.y, duration: 1, ease }, 0);
   tl.to(veil.material.uniforms.uOpacity, { value: 1, duration: 0.9, ease: "power2.inOut" }, 0);
 }
@@ -1412,7 +1186,10 @@ function openCase(record) {
 
     // Reopening the album that is already playing just restores the UI
     // around the existing playback instead of restarting the track.
-    showPlayer(record.album, { autoplayFirst: false });
+    const resuming = nowPlayingRecord === record;
+    nowPlayingRecord = record;
+    setFloaterAlbum(record);
+    showPlayer(record.album, { autoplayFirst: !resuming });
     syncMiniPlayer();
   };
 
@@ -1470,28 +1247,22 @@ function setPanelCollapsed(collapsed) {
   const opts = { duration: 0.7, ease: "power3.inOut", overwrite: "auto" };
   gsap.to(viewShift, { x: shift.x, y: shift.y, ...opts });
   gsap.to(camera.position, { z: OPEN_Z + dist, ...opts });
-  gsap.to(camera.position, { x: openTargetX(), ...opts });
-  gsap.to(lookTarget, { x: openTargetX(), ...opts });
 }
 function showPlayer(album, { autoplayFirst = true } = {}) {
   const panel = $("player-panel");
   panel.classList.remove("hidden");
   $("player-title").textContent = album.title;
   $("player-artist").textContent = album.artist;
-  $("player-art").src = selected ? artworkUrl(selected) : "";
-  for (const id of ["play-btn", "prev-btn", "next-btn", "seek"]) $(id).disabled = !album.tracks.length;
+  $("player-art").src = album.art.front || "";
 
   const list = $("track-list");
   list.innerHTML = "";
   album.tracks.forEach((track, i) => {
     const li = document.createElement("li");
-    const button = document.createElement("button");
-    button.type = "button";
-    button.innerHTML = '<span class="n"></span><span class="eq" aria-hidden="true"><i></i><i></i><i></i></span><span class="t"></span>';
-    li.appendChild(button);
+    li.innerHTML = '<span class="n"></span><span class="eq"><i></i><i></i><i></i></span><span class="t"></span>';
     li.querySelector(".n").textContent = i + 1;
     li.querySelector(".t").textContent = track.title;
-    button.addEventListener("click", () => playTrack(album, i));
+    li.addEventListener("click", () => playTrack(album, i));
     list.appendChild(li);
   });
 
@@ -1505,23 +1276,18 @@ function showPlayer(album, { autoplayFirst = true } = {}) {
 
 function highlightTrack(index) {
   const items = [...$("track-list").children];
-  items.forEach((li, i) => {
-    li.classList.toggle("active", i === index);
-    li.querySelector("button")?.setAttribute("aria-current", String(i === index));
-  });
+  items.forEach((li, i) => li.classList.toggle("active", i === index));
   const active = items[index];
   if (active && active.scrollIntoView) active.scrollIntoView({ block: "nearest" });
 }
 
 function playTrack(album, index) {
+  currentTrackIndex = index;
   const track = album.tracks[index];
   if (!track) return;
-  currentTrackIndex = index;
   audioEl.src = track.url;
+  audioEl.play().catch(() => {});
   ensureAudioGraph();
-  audioEl.play().catch((error) => {
-    if (error.name !== "AbortError") notify("Playback could not start. Tap Play to try again.");
-  });
   highlightTrack(index);
   updateMediaSession(album, track);
   syncMiniPlayer();
@@ -1532,10 +1298,8 @@ function playTrack(album, index) {
 function syncMiniPlayer() {
   const mini = $("mini-player");
   const show = mode === "browse" && !!nowPlayingRecord;
-  const changed = document.body.classList.contains("has-mini") !== show;
   mini.classList.toggle("hidden", !show);
   document.body.classList.toggle("has-mini", show);
-  if (changed && mode === "browse" && cases.length && window.innerWidth < 1100) flyToBrowsePose();
   if (!show) return;
 
   const album = nowPlayingRecord.album;
@@ -1544,15 +1308,12 @@ function syncMiniPlayer() {
   titleEl.textContent = track ? track.title : album.title;
   titleEl.title = titleEl.textContent;
   $("mini-player-artist").textContent = album.artist;
-  $("mini-player-art").src = artworkUrl(nowPlayingRecord);
+  $("mini-player-art").src = album.art.front || "";
 }
 
 function togglePlayback() {
-  if (!nowPlayingRecord || !audioEl.getAttribute("src")) return;
-  if (audioEl.paused) {
-    ensureAudioGraph();
-    audioEl.play().catch(() => notify("Playback could not start. Tap Play to try again."));
-  }
+  if (!audioEl.src) return;
+  if (audioEl.paused) audioEl.play().catch(() => {});
   else audioEl.pause();
 }
 
@@ -1648,23 +1409,12 @@ function wirePlayerControls() {
 
   audioEl.addEventListener("play", () => (document.body.dataset.playing = "true"));
   audioEl.addEventListener("pause", () => (document.body.dataset.playing = "false"));
-  audioEl.addEventListener("ended", () => {
-    if (!nowPlayingRecord) return;
-    if (currentTrackIndex + 1 < nowPlayingRecord.album.tracks.length) stepTrack(1);
-    else {
-      document.body.dataset.playing = "false";
-      syncMiniPlayer();
-    }
-  });
-  audioEl.addEventListener("error", () => {
-    if (nowPlayingRecord) notify("This track could not be played.");
-  });
+  audioEl.addEventListener("ended", () => stepTrack(1));
   audioEl.addEventListener("timeupdate", updateTimes);
   audioEl.addEventListener("loadedmetadata", updateTimes);
 
   seek.addEventListener("pointerdown", () => (scrubbing = true));
   window.addEventListener("pointerup", () => (scrubbing = false));
-  window.addEventListener("pointercancel", () => (scrubbing = false));
   seek.addEventListener("input", () => {
     if (!audioEl.duration) return;
     audioEl.currentTime = (seek.value / 1000) * audioEl.duration;
@@ -1686,8 +1436,8 @@ function wireMediaSession() {
       /* action not supported in this browser */
     }
   };
-  set("play", () => { if (audioEl.paused) togglePlayback(); });
-  set("pause", () => audioEl.pause());
+  set("play", togglePlayback);
+  set("pause", togglePlayback);
   set("previoustrack", previousTrack);
   set("nexttrack", () => stepTrack(1));
   set("stop", stopPlayback);
@@ -1707,19 +1457,18 @@ function updateMediaSession(album, track) {
 // Audio graph and visualizer
 // ---------------------------------------------------------------------------
 function ensureAudioGraph() {
-  if (!window.AudioContext && !window.webkitAudioContext) return;
   if (audioCtx) {
-    if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+    if (audioCtx.state === "suspended") audioCtx.resume();
     return;
   }
   audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
   const source = audioCtx.createMediaElementSource(audioEl);
   analyser = audioCtx.createAnalyser();
   analyser.fftSize = 64;
   freqData = new Uint8Array(analyser.frequencyBinCount);
   source.connect(analyser);
   analyser.connect(audioCtx.destination);
+  drawVisualizer();
 }
 
 function sizeVisualizer() {
@@ -1732,6 +1481,7 @@ function sizeVisualizer() {
 }
 
 function drawVisualizer() {
+  requestAnimationFrame(drawVisualizer);
   if (!analyser || !visCtx || mode !== "open") return;
   analyser.getByteFrequencyData(freqData);
   const w = 40;
@@ -1760,37 +1510,31 @@ function onResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(window.innerWidth, window.innerHeight);
-  updateWallpaperCrop();
   lastShift.x = lastShift.y = NaN; // force the view offset to be rebuilt
 
   if (mode === "browse") {
     const p = browsePose();
-    camera.position.y = p.y;
     camera.position.z = p.z;
-    viewShift.x = 0;
     viewShift.y = p.shiftY * window.innerHeight;
   } else if (mode === "open") {
     const shift = openShift();
     viewShift.x = shift.x;
     viewShift.y = shift.y;
     camera.position.z = OPEN_Z + openDistance();
-    camera.position.x = lookTarget.x = openTargetX();
     setVeilDistance(openDistance() + 0.7);
   }
 }
 
-function animate(timestamp = 0) {
+function animate() {
   requestAnimationFrame(animate);
-  if (document.hidden || timestamp - lastFrame < 1000 / 40) return;
-  lastFrame = timestamp;
   const delta = Math.min(clock.getDelta(), 0.05);
   camera.lookAt(lookTarget);
   updateViewShift();
   updateTilt(delta);
   updateDiscSpin(delta);
+  updateFloater(delta);
   updateBlobs();
   updateLight();
-  drawVisualizer();
   veil.visible = veil.material.uniforms.uOpacity.value > 0.002;
   renderer.render(scene, camera);
 }
@@ -1807,12 +1551,11 @@ function updateLight() {
 function updateTilt(delta) {
   const k = 1 - Math.exp(-8 * delta);
   cases.forEach((c, i) => {
-    if (!c.group.visible) return;
     let ty = 0;
     let tx = 0;
     if (mode === "open" && c === selected) {
-      ty = reduceMotion ? 0 : pointerNDC.x * 0.16;
-      tx = reduceMotion ? 0 : -pointerNDC.y * 0.08;
+      ty = pointerNDC.x * 0.16;
+      tx = -pointerNDC.y * 0.08;
     } else if (mode === "browse" && c === hoverRecord && i === browseIndex) {
       ty = hoverLocal.x * 0.16;
       tx = -hoverLocal.y * 0.1;
