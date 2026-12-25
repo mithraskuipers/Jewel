@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1200" viewBox="0 0 1920 1200">
+<defs>
+ <linearGradient id="base" x2="1" y2="1"><stop stop-color="#081426"/><stop offset=".48" stop-color="#183d61"/><stop offset="1" stop-color="#07101f"/></linearGradient>
+ <linearGradient id="fold" x1=".1" y1="0" x2=".7" y2="1"><stop stop-color="#80c9df"/><stop offset=".22" stop-color="#427d9d"/><stop offset=".51" stop-color="#1b395c"/><stop offset=".72" stop-color="#12253d"/><stop offset="1" stop-color="#355779"/></linearGradient>
+ <linearGradient id="rim" x2="0" y2="1"><stop stop-color="#b6e4ed" stop-opacity=".85"/><stop offset="1" stop-color="#26496c" stop-opacity="0"/></linearGradient>
+ <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".7" numOctaves="3" stitchTiles="stitch"/></filter>
+</defs>
+<path fill="url(#base)" d="M0 0h1920v1200H0z"/>
+<path fill="url(#fold)" d="M-120 690C250 780 390 260 780 210S1510 470 2040 100V1300H-120Z"/>
+<path fill="none" stroke="url(#rim)" stroke-width="3" d="M-120 690C250 780 390 260 780 210S1510 470 2040 100"/>
+<path fill="url(#fold)" d="M-120 1000C320 1060 620 570 1000 590S1630 770 2040 400V1300H-120Z"/>
+<path fill="none" stroke="url(#rim)" stroke-width="3" d="M-120 1000C320 1060 620 570 1000 590S1630 770 2040 400"/>
+<path fill="url(#fold)" d="M-120 1270C400 1320 740 850 1210 890S1770 900 2040 740V1300H-120Z"/>
+<path fill="#fff" opacity=".035" filter="url(#grain)" d="M0 0h1920v1200H0z"/>
+</svg>

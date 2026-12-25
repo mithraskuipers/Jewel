@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1920" height="1200" viewBox="0 0 1920 1200">
+<defs>
+ <radialGradient id="base" cx=".62" cy=".35" r=".8"><stop stop-color="#784b53"/><stop offset=".5" stop-color="#432b43"/><stop offset="1" stop-color="#1c1b32"/></radialGradient>
+ <linearGradient id="fold" x1="0" y1="0" x2=".6" y2="1"><stop stop-color="#f0bb9b"/><stop offset=".18" stop-color="#ba796f"/><stop offset=".48" stop-color="#754655"/><stop offset=".8" stop-color="#39253d"/><stop offset="1" stop-color="#6c4050"/></linearGradient>
+ <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".72" numOctaves="3" stitchTiles="stitch"/></filter>
+</defs>
+<path fill="url(#base)" d="M0 0h1920v1200H0z"/>
+<path fill="url(#fold)" d="M-100 400C270 250 530 550 910 500S1500 100 2020 150V1300H-100Z"/>
+<path fill="url(#fold)" d="M-100 740C310 570 640 850 1050 720S1680 380 2020 450V1300H-100Z"/>
+<path fill="url(#fold)" d="M-100 1080C390 900 710 1100 1200 940S1770 710 2020 760V1300H-100Z"/>
+<path fill="#fff" opacity=".04" filter="url(#grain)" d="M0 0h1920v1200H0z"/>
+</svg>
